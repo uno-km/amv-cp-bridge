@@ -88,6 +88,33 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization"],
 )
 
+# Browser access is limited to the allow-listed dashboard origins and extensions.
+# Non-browser local clients (BeatCut backend, MCP server, CLI) send no Origin header and pass.
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+
+
+@app.middleware("http")
+async def _local_origin_guard(request: Request, call_next):
+    host_header = (request.headers.get("host") or "").strip().lower()
+    host_only = host_header.split("]", 1)[0] + "]" if host_header.startswith("[") else host_header.rsplit(":", 1)[0]
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    reason = ""
+    if host_only and host_only not in _LOOPBACK_HOSTS:
+        reason = f"허용되지 않은 Host 헤더: {host_only}"
+    elif origin and not (origin in ALLOWED_ORIGINS or re.match(r"^chrome-extension://", origin)):
+        reason = f"허용되지 않은 Origin: {origin}"
+    elif not origin and (request.headers.get("sec-fetch-site") or "").lower() == "cross-site":
+        reason = "교차 사이트 브라우저 요청은 허용되지 않습니다."
+    if reason:
+        return JSONResponse(status_code=403, content={"error": {"message": reason, "type": "origin_rejected"}})
+    request.state.browser_origin = bool(origin)
+    return await call_next(request)
+
+
+def _allow_local_paths(request: Request) -> bool:
+    return not bool(getattr(request.state, "browser_origin", False))
+
+
 engine = CopilotEngine()
 
 
@@ -456,10 +483,17 @@ def resolve_is_deepthink(
     return bool(global_setting)
 
 
-def _resolve_media_input(raw_url: str, file_paths: List[str], temp_files: List[str]) -> None:
-    """data URI, file:// URL, 또는 로컬 파일 경로를 임시/실제 첨부 파일 목록으로 해석한다."""
+def _resolve_media_input(
+    raw_url: str, file_paths: List[str], temp_files: List[str], *, allow_local: bool = True
+) -> None:
+    """data URI, file:// URL, 또는 로컬 파일 경로를 임시/실제 첨부 파일 목록으로 해석한다.
+
+    브라우저 출처 요청(allow_local=False)은 data URI만 허용하며, 해석할 수 없는 항목은 400으로 거부한다.
+    """
     if not isinstance(raw_url, str) or not raw_url:
         return
+    if not raw_url.startswith("data:") and not allow_local:
+        raise HTTPException(status_code=400, detail="브라우저 요청에서는 data URI 첨부만 허용됩니다.")
     if raw_url.startswith("data:"):
         match = re.match(r"^data:([^;]+);base64,(.+)$", raw_url)
         if match:
@@ -470,26 +504,34 @@ def _resolve_media_input(raw_url: str, file_paths: List[str], temp_files: List[s
                 ext = ".jpg"
             tmp_path = TEMP_UPLOADS_DIR / f"upload_{int(time.time())}_{uuid.uuid4().hex[:8]}{ext}"
             try:
-                tmp_path.write_bytes(base64.b64decode(b64_data))
-                file_paths.append(str(tmp_path))
-                temp_files.append(str(tmp_path))
+                decoded = base64.b64decode(b64_data, validate=True)
             except Exception as b64_err:
-                print(f"[!] Base64 디코딩 실패: {b64_err}")
+                raise HTTPException(status_code=400, detail=f"첨부 data URI base64 디코딩 실패: {b64_err}")
+            tmp_path.write_bytes(decoded)
+            file_paths.append(str(tmp_path))
+            temp_files.append(str(tmp_path))
+        else:
+            raise HTTPException(status_code=400, detail="첨부 data URI 형식 오류 (data:<mime>;base64,<data>)")
     elif raw_url.startswith("file://"):
         local_p = raw_url[7:]
         if local_p.startswith("/") and os.name == "nt" and len(local_p) > 2 and local_p[2] == ":":
             local_p = local_p[1:]
-        if os.path.isfile(local_p):
-            file_paths.append(local_p)
+        if not os.path.isfile(local_p):
+            raise HTTPException(status_code=400, detail=f"첨부 파일을 찾을 수 없습니다: {local_p[:120]}")
+        file_paths.append(local_p)
     elif os.path.isfile(raw_url):
         file_paths.append(raw_url)
+    else:
+        raise HTTPException(status_code=400, detail=f"첨부 항목을 해석할 수 없습니다: {raw_url[:80]}")
 
 
 def parse_messages_and_files(
     messages: List[ChatMessage],
     model_name: str,
     reasoning_effort: Optional[str] = None,
-    is_reasoning: bool = False
+    is_reasoning: bool = False,
+    *,
+    allow_local: bool = True,
 ) -> Tuple[str, List[str], List[str]]:
     """OpenAI Vision 및 멀티턴 메시지를 파싱하여 텍스트 프롬프트, 첨부 파일 목록, 임시 파일 목록을 반환"""
     prompt_parts = []
@@ -506,36 +548,43 @@ def parse_messages_and_files(
             "(Provide your direct answer and conclusion)\n"
         )
 
-    for msg in messages:
-        role_prefix = "[시스템]" if msg.role == "system" else ("[질문]" if msg.role == "user" else "[답변]")
-        text_content = ""
+    try:
+        for msg in messages:
+            role_prefix = "[시스템]" if msg.role == "system" else ("[질문]" if msg.role == "user" else "[답변]")
+            text_content = ""
 
-        if isinstance(msg.content, str):
-            text_content = msg.content
-        elif isinstance(msg.content, list):
-            parts = []
-            for item in msg.content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    itype = item.get("type", "")
-                    if itype == "text":
-                        parts.append(item.get("text", ""))
-                    elif itype in ("image_url", "image", "file", "file_url"):
-                        target = item.get("image_url") or item.get("file") or item.get("url") or ""
-                        raw_url = target if isinstance(target, str) else (target.get("url", "") if isinstance(target, dict) else "")
-                        if not raw_url and isinstance(target, dict):
-                            raw_url = target.get("image_url", "")
-                        if isinstance(raw_url, str):
-                            _resolve_media_input(raw_url, file_paths, temp_files)
-                    elif itype == "file_path":
-                        p = item.get("path", "")
-                        if isinstance(p, str) and os.path.isfile(p):
+            if isinstance(msg.content, str):
+                text_content = msg.content
+            elif isinstance(msg.content, list):
+                parts = []
+                for item in msg.content:
+                    if isinstance(item, str):
+                        parts.append(item)
+                    elif isinstance(item, dict):
+                        itype = item.get("type", "")
+                        if itype == "text":
+                            parts.append(item.get("text", ""))
+                        elif itype in ("image_url", "image", "file", "file_url"):
+                            target = item.get("image_url") or item.get("file") or item.get("url") or ""
+                            raw_url = target if isinstance(target, str) else (target.get("url", "") if isinstance(target, dict) else "")
+                            if not raw_url and isinstance(target, dict):
+                                raw_url = target.get("image_url", "")
+                            if isinstance(raw_url, str):
+                                _resolve_media_input(raw_url, file_paths, temp_files, allow_local=allow_local)
+                        elif itype == "file_path":
+                            p = item.get("path", "")
+                            if not allow_local:
+                                raise HTTPException(status_code=400, detail="브라우저 요청에서는 file_path 첨부가 허용되지 않습니다.")
+                            if not (isinstance(p, str) and os.path.isfile(p)):
+                                raise HTTPException(status_code=400, detail=f"첨부 파일을 찾을 수 없습니다: {str(p)[:120]}")
                             file_paths.append(p)
-            text_content = " ".join(parts).strip()
+                text_content = " ".join(parts).strip()
 
-        if text_content:
-            prompt_parts.append(f"{role_prefix}: {text_content}")
+            if text_content:
+                prompt_parts.append(f"{role_prefix}: {text_content}")
+    except HTTPException:
+        cleanup_temp_files(temp_files)
+        raise
 
     prompt = "\n\n".join(prompt_parts)
     return prompt, file_paths, temp_files
@@ -574,7 +623,8 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
         req.messages,
         req.model or "gpt-5.6-sol",
         req.reasoning_effort,
-        is_reasoning=is_thinking_model
+        is_reasoning=is_thinking_model,
+        allow_local=_allow_local_paths(request),
     )
     prompt_bytes = len(prompt.encode("utf-8", errors="ignore"))
     request_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
@@ -757,8 +807,12 @@ async def images_generations(req: ImageGenerationRequest, request: Request):
 
     file_paths: List[str] = []
     temp_files: List[str] = []
-    for raw_ref in req.reference_images:
-        _resolve_media_input(raw_ref, file_paths, temp_files)
+    try:
+        for raw_ref in req.reference_images:
+            _resolve_media_input(raw_ref, file_paths, temp_files, allow_local=_allow_local_paths(request))
+    except HTTPException:
+        cleanup_temp_files(temp_files)
+        raise
 
     try:
         out = await engine.generate_image(

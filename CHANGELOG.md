@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- Browser-origin guard: requests whose `Origin` is not an allow-listed dashboard origin or a `chrome-extension://` origin, cross-site browser requests and non-loopback `Host` headers are rejected (403).
+- Attachments from browser-origin requests accept only data URIs; unresolvable attachments (missing file, malformed data URI) return 400 instead of being skipped, and temporary files from a partially parsed request are removed.
+
 ## 1.4.1
 
 ### Fixed
