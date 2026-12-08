@@ -247,9 +247,11 @@ def main():
     subparsers = parser.add_subparsers(dest="command", help="실행할 명령을 선택하십시오")
 
     # dashboard
+    from amv_hub import service_port
+    _default_port = service_port("copilot", 11500)
     p_dash = subparsers.add_parser("dashboard", help="게이트웨이 기동 및 웹 대시보드 자동 열기")
     p_dash.add_argument("--host", default="127.0.0.1", help="바인딩 호스트 (기본: 127.0.0.1)")
-    p_dash.add_argument("--port", type=int, default=11500, help="게이트웨이 포트 (기본: 11500)")
+    p_dash.add_argument("--port", type=int, default=_default_port, help=f"게이트웨이 포트 (기본: {_default_port})")
 
     # status
     p_status = subparsers.add_parser("status", help="워커 풀 메모리 상태 및 텔레메트리 DB 요약 점검")
@@ -268,7 +270,7 @@ def main():
     # gateway
     p_gateway = subparsers.add_parser("gateway", help="OpenAI 규격 REST API 게이트웨이 구동")
     p_gateway.add_argument("--host", default="127.0.0.1", help="바인딩 호스트 (기본: 127.0.0.1)")
-    p_gateway.add_argument("--port", type=int, default=11500, help="게이트웨이 포트 (기본: 11500)")
+    p_gateway.add_argument("--port", type=int, default=_default_port, help=f"게이트웨이 포트 (기본: {_default_port})")
 
     # serve
     p_serve = subparsers.add_parser("serve", help="FastMCP 서버 구동 (Cursor, Claude, Antigravity)")
@@ -305,7 +307,7 @@ def main():
             from .gui import launch_gui
         except (ImportError, ValueError):
             from amv_cp_bridge.gui import launch_gui
-        launch_gui(host="127.0.0.1", port=11500)
+        launch_gui(host="127.0.0.1", port=_default_port)
 
 if __name__ == "__main__":
     try:

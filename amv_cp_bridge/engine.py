@@ -63,6 +63,25 @@ class CopilotQuotaError(RuntimeError):
     """The account reached its daily Copilot generation limit."""
 
 
+# After "you can't generate more images today" an account is not asked for images again for this long.
+# Copilot does not state the reset time; after the wait the account is simply tried once more.
+IMAGE_QUOTA_COOLDOWN_SEC = float(os.environ.get("AMV_CP_IMAGE_QUOTA_COOLDOWN_SEC", str(6 * 3600)))
+
+
+# Hard limit for one image job on one account: the page-level timeout plus time for connecting, attaching and saving.
+# A browser that disappeared mid-job left a Playwright call pending for more than 15 minutes (observed 2026-11-30).
+IMAGE_WATCHDOG_GRACE_SEC = 150.0
+ATTACHMENT_REMOVE_SELECTOR = 'button[aria-label$=" 제거"], button[aria-label^="Remove "]'
+UPLOAD_BUSY_SELECTOR = '[role="progressbar"][aria-label="업로드 중"], [role="progressbar"][aria-label*="Uploading"]'
+UPLOAD_TIMEOUT_SEC = 60.0
+MAX_STALE_ATTACHMENTS = 20
+STILL_WORKING_GRACE_SEC = 120.0
+
+
+class CopilotAttachmentError(RuntimeError):
+    """A requested file could not be attached; the prompt must not be sent without it."""
+
+
 class CopilotTransientError(RuntimeError):
     """Temporary service busy or rate-limit response from Copilot."""
 
@@ -71,9 +90,19 @@ class CopilotPolicyRefusalError(RuntimeError):
     """Content generation refused by Copilot policy."""
 
 
+class CopilotClaimedLimitError(CopilotTransientError):
+    """Copilot answered that an "image generation limit" blocks the request, without naming a daily quota.
+
+    Whether such a reply reflects a real limit is not established, so the next account is tried and the
+    quota cooldown is not started.
+    """
+
+
 _RE_QUOTA = re.compile(
     r"(any more images today|more images today|generate any more images|오늘.{0,20}(더 이상|더이상).{0,20}(이미지|생성)|"
-    r"이미지.{0,20}(하루|오늘|일일).{0,20}(한도|제한|초과)|daily (?:image )?(?:limit|quota))",
+    r"이미지.{0,20}(하루|오늘|일일).{0,20}(한도|제한|초과)|오늘은?[^.]{0,20}이미지[^.]{0,10}더\s*(?:생성|만들)[^.]{0,8}수\s*없|"
+    r"지금은[^.]{0,20}이미지[^.]{0,10}더\s*(?:생성|만들)[^.]{0,8}수\s*없[^.]{0,10}\.\s*내일\s*다시|"
+    r"daily (?:image )?(?:limit|quota))",
     re.IGNORECASE,
 )
 _RE_TRANSIENT = re.compile(
@@ -81,11 +110,46 @@ _RE_TRANSIENT = re.compile(
     r"try again later|please try again|something went wrong|went wrong|temporarily)",
     re.IGNORECASE,
 )
+_RE_ATTACHMENT_LABEL = re.compile(r"\.[A-Za-z0-9]{2,5}(?: 제거)?$")  # label of a file chip
+_RE_CLAIMED_LIMIT = re.compile(
+    r"(이미지\s*(?:생성|제작)\s*(?:의\s*)?한도|image[\s-](?:generation|creation)[\s-]limit)",
+    re.IGNORECASE,
+)
+_RE_STILL_WORKING = re.compile(r"아직\s*작업(?:하는)?\s*중|still\s+working\s+on", re.IGNORECASE)
+_RE_IMAGE_PENDING = re.compile(
+    r"(이미지\s*(?:를\s*)?(?:생성|만드는)\s*중|처리\s*중\s*(?:\.{3}|…)?\s*$|(?:Creating|Generating)\s+(?:an?\s+|the\s+|your\s+)?image)",
+    re.IGNORECASE,
+)
 _RE_REFUSAL = re.compile(
     r"(생성할 수 없|만들 수 없|도와드릴 수 없|도움을 드릴 수 없|정책|가이드라인|사용할 수 없는 요청|"
     r"can['’]?t (?:create|generate|help)|cannot (?:create|generate)|unable to (?:create|generate)|content policy|against .*policy)",
     re.IGNORECASE,
 )
+
+
+def _is_image_pending(text: str, shown_sec: float = 0.0) -> bool:
+    """A placeholder such as "이미지 생성 중..." is not the answer: the image has not arrived yet.
+
+    A "still working, please wait" reply is waited on only for STILL_WORKING_GRACE_SEC, since it may be final.
+    """
+    if len(text) > 200:
+        return False
+    if _RE_IMAGE_PENDING.search(text):
+        return True
+    return shown_sec < STILL_WORKING_GRACE_SEC and bool(_RE_STILL_WORKING.search(text))
+
+
+def _no_image_error(clean_text: str, received: int) -> Exception:
+    """Classify a Copilot answer that carried no usable image. Order matters: a stated daily quota wins."""
+    if _RE_QUOTA.search(clean_text):
+        return CopilotQuotaError(f"[일일 한도 초과] {clean_text[:250]}")
+    if _RE_CLAIMED_LIMIT.search(clean_text):
+        return CopilotClaimedLimitError(f"[한도 주장(미확인)] {clean_text[:250]}")
+    if _RE_TRANSIENT.search(clean_text):
+        return CopilotTransientError(f"[일시 제한] {clean_text[:250]}")
+    if _RE_REFUSAL.search(clean_text):
+        return CopilotPolicyRefusalError(f"[정책 거부] {clean_text[:300]}")
+    return RuntimeError(f"생성된 이미지를 찾지 못했습니다(수신 <img> {received}건). 응답: {clean_text[:200]}")
 
 
 def _is_login_url(url: str) -> bool:
@@ -293,6 +357,7 @@ class CopilotWorker:
         self.page: Optional[Page] = None
         self._lock = asyncio.Lock()
         self._reserved: bool = False
+        self.image_quota_until: float = 0.0
         self.login_state: str = _read_login_states().get(str(port), "unknown")
         _meta = _read_account_meta().get(str(port), {})
         self.login_identity: str = str(_meta.get("identity") or "")
@@ -1079,11 +1144,50 @@ class CopilotWorker:
                     await self.cleanup()
                     self.kill_browser_process(force=(not was_alive or not connected))
 
+    async def _clear_attachments(self, page: Page) -> None:
+        """Remove files an earlier job left in the composer: they would be sent along with the next prompt."""
+        removed = 0
+        try:
+            while removed <= MAX_STALE_ATTACHMENTS:
+                buttons = page.locator(ATTACHMENT_REMOVE_SELECTOR)
+                stale = None
+                for index in range(await buttons.count()):
+                    if _RE_ATTACHMENT_LABEL.search(await buttons.nth(index).get_attribute("aria-label") or ""):
+                        stale = buttons.nth(index)
+                        break
+                if stale is None:
+                    if removed:
+                        print(f"[*] [{self.name}] 입력창에 남아 있던 이전 첨부 {removed}개를 제거했습니다.")
+                    return
+                await stale.click(timeout=5000)
+                removed += 1
+                await asyncio.sleep(0.4)
+        except Exception as exc:
+            raise CopilotAttachmentError(
+                f"AMU_ERR_ATTACHMENT: [{self.name}] 입력창의 이전 첨부를 제거하지 못해 요청을 보내지 않았습니다: {type(exc).__name__}: {exc}"
+            ) from exc
+        raise CopilotAttachmentError(
+            f"AMU_ERR_ATTACHMENT: [{self.name}] 이전 첨부가 {MAX_STALE_ATTACHMENTS}개를 넘게 남아 요청을 보내지 않았습니다."
+        )
+
+    async def _wait_for_uploads(self, page: Page) -> None:
+        busy = page.locator(UPLOAD_BUSY_SELECTOR)
+        deadline = time.time() + UPLOAD_TIMEOUT_SEC
+        while await busy.count():
+            if time.time() >= deadline:
+                await self._clear_attachments(page)
+                raise CopilotAttachmentError(
+                    f"AMU_ERR_ATTACHMENT: [{self.name}] 업로드가 {UPLOAD_TIMEOUT_SEC:.0f}초 안에 끝나지 않아 요청을 보내지 않았습니다."
+                )
+            await asyncio.sleep(0.5)
+
     async def _attach_files(self, page: Page, file_paths: List[str]):
         """Copilot 웹페이지 입력창에 이미지 및 파일을 안전하게 첨부"""
         valid_files = [str(Path(f).resolve()) for f in file_paths if os.path.isfile(f)]
-        if not valid_files:
-            return
+        if len(valid_files) != len(file_paths):
+            raise CopilotAttachmentError(
+                f"AMU_ERR_ATTACHMENT: 첨부할 파일 {len(file_paths)}개 중 {len(file_paths) - len(valid_files)}개를 찾을 수 없습니다. 요청을 보내지 않았습니다."
+            )
 
         print(f"[*] [{self.name}] 파일 {len(valid_files)}개 첨부 시도: {[Path(f).name for f in valid_files]}")
         try:
@@ -1098,7 +1202,11 @@ class CopilotWorker:
             print(f"[+] [{self.name}] 파일 업로드 주입 완료. 프리뷰 렌더링 대기...")
             await asyncio.sleep(2.5)
         except Exception as exc:
-            print(f"[!] [{self.name}] 파일 첨부 중 경고 (텍스트 질의 계속 진행): {exc}")
+            # Sending the prompt without its reference files would silently produce a different result.
+            raise CopilotAttachmentError(
+                f"AMU_ERR_ATTACHMENT: [{self.name}] 파일 {len(valid_files)}개를 첨부하지 못해 요청을 보내지 않았습니다: {type(exc).__name__}: {exc}"
+            ) from exc
+        await self._wait_for_uploads(page)
 
     async def _prepare_and_submit(self, prompt: str, *, reset_chat: bool = True, file_paths: Optional[List[str]] = None) -> Page:
         page = await self.connect()
@@ -1120,6 +1228,7 @@ class CopilotWorker:
             await self.ensure_model_selected(page)
         elif reset_chat:
             await self.new_chat()
+        await self._clear_attachments(page)
         if file_paths:
             await self._attach_files(page, file_paths)
         await self._submit_prompt(page, prompt)
@@ -1258,6 +1367,7 @@ class CopilotWorker:
                 deadline = time.time() + max(10.0, float(timeout_sec))
                 done_ticks = 0
                 err_ticks = 0
+                shown_text, shown_since = "", time.time()
                 await asyncio.sleep(3.0)
                 while time.time() < deadline:
                     state = await page.evaluate(r"""() => {
@@ -1270,7 +1380,10 @@ class CopilotWorker:
                         const imgCount = last ? last.querySelectorAll('img').length : 0;
                         return { stopping: !!stopBtn, hasContent: hasText || imgCount > 0, imgCount, text };
                     }""")
-                    if not state.get("stopping") and state.get("hasContent"):
+                    if (state.get("text") or "") != shown_text:
+                        shown_text, shown_since = state.get("text") or "", time.time()
+                    pending = state.get("imgCount", 0) == 0 and _is_image_pending(shown_text, time.time() - shown_since)
+                    if not state.get("stopping") and state.get("hasContent") and not pending:
                         done_ticks += 1
                         if done_ticks >= 3:
                             break
@@ -1279,7 +1392,8 @@ class CopilotWorker:
                         # 생성 중지 버튼이 오류 화면에서 굳어도(일시 오류/한도/정책 문구) 즉시 실패 분류 후 페일오버한다.
                         txt_now = state.get("text") or ""
                         if state.get("imgCount", 0) == 0 and txt_now and (
-                            _RE_TRANSIENT.search(txt_now) or _RE_QUOTA.search(txt_now) or _RE_REFUSAL.search(txt_now)
+                            _RE_TRANSIENT.search(txt_now) or _RE_QUOTA.search(txt_now)
+                            or _RE_CLAIMED_LIMIT.search(txt_now) or _RE_REFUSAL.search(txt_now)
                         ):
                             err_ticks += 1
                             if err_ticks >= 4:
@@ -1352,13 +1466,7 @@ class CopilotWorker:
                     })
 
                 if not valid_images:
-                    if _RE_QUOTA.search(clean_text):
-                        raise CopilotQuotaError(f"[일일 한도 초과] {clean_text[:250]}")
-                    if _RE_TRANSIENT.search(clean_text):
-                        raise CopilotTransientError(f"[일시 제한] {clean_text[:250]}")
-                    if _RE_REFUSAL.search(clean_text):
-                        raise CopilotPolicyRefusalError(f"[정책 거부] {clean_text[:300]}")
-                    raise RuntimeError(f"생성된 이미지를 찾지 못했습니다(수신 <img> {len(extracted.get('items', []))}건). 응답: {clean_text[:200]}")
+                    raise _no_image_error(clean_text, len(extracted.get("items", [])))
 
                 return {"images": valid_images, "text": clean_text, "worker_port": self.port}
             except Exception as exc:
@@ -1576,6 +1684,10 @@ def _load_accounts() -> List[Dict[str, Any]]:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             if isinstance(loaded, list) and len(loaded) > 0 and loaded != legacy_defaults:
+                from amv_hub import resolve_profile_dir
+                for item in loaded:
+                    if isinstance(item, dict) and item.get("profile_dir"):
+                        item["profile_dir"] = resolve_profile_dir(str(item["profile_dir"]), base_dir=CONFIG_DIR)
                 return loaded
         except Exception as exc:
             print(f"[!] accounts.json 읽기 실패, 기본값으로 재생성합니다: {exc}")
@@ -2169,11 +2281,16 @@ class CopilotPool:
         ip_addr: str = "",
     ) -> Dict[str, Any]:
         """이미지 생성: 완료 시까지 버퍼링하고 정책 거부를 제외한 실패/할당량 소진 시 다음 워커로 페일오버한다."""
+        now = time.time()
+        cooling = [w for w in self.workers if getattr(w, "image_quota_until", 0.0) > now]
+        if self.workers and len(cooling) == len(self.workers):
+            waits = ", ".join(f"{w.name}(:{w.port}) {time.strftime('%m-%d %H:%M', time.localtime(w.image_quota_until))}까지" for w in cooling)
+            raise CopilotQuotaError(f"[일일 한도 초과] 모든 Copilot 계정이 이미지 한도 대기 중입니다: {waits}")
         task_id, preview, task_entry = self._enqueue_task(prompt, source)
         t_start = time.time()
         started_running = False
-        excluded_ports: set = set()
-        max_attempts = max(1, len(self.workers))
+        excluded_ports: set = {w.port for w in cooling}
+        max_attempts = max(1, len(self.workers) - len(cooling))
         last_worker: Optional[CopilotWorker] = None
         collected_bytes = 0
         resp_text = ""
@@ -2192,13 +2309,26 @@ class CopilotPool:
                             "queued": self.queued_count,
                             "workers": self._worker_brief()})
                 try:
-                    out = await worker.generate_image(
-                        prompt,
-                        file_paths=file_paths,
-                        reset_chat=reset_chat,
-                        timeout_sec=timeout_sec,
-                        min_bytes=min_bytes,
-                    )
+                    limit = timeout_sec + IMAGE_WATCHDOG_GRACE_SEC
+                    try:
+                        out = await asyncio.wait_for(
+                            worker.generate_image(
+                                prompt,
+                                file_paths=file_paths,
+                                reset_chat=reset_chat,
+                                timeout_sec=timeout_sec,
+                                min_bytes=min_bytes,
+                            ),
+                            timeout=limit,
+                        )
+                    except asyncio.TimeoutError as te:
+                        try:
+                            await asyncio.wait_for(worker.cleanup(), timeout=20)  # drop the dead page and connection
+                        except Exception as exc:
+                            print(f"[!] [{worker.name}] 중단 후 연결 정리 경고: {type(exc).__name__}: {exc}")
+                        raise CopilotTransientError(
+                            f"AMU_ERR_WATCHDOG: [{worker.name} :{worker.port}] 이미지 작업이 {limit:.0f}초 안에 끝나지 않아 중단했습니다."
+                        ) from te
                     collected_bytes = sum(int(im.get("bytes_len", 0)) for im in out.get("images", []))
                     resp_text = str(out.get("text") or "")
                     success = True
@@ -2206,10 +2336,16 @@ class CopilotPool:
                 except CopilotPolicyRefusalError:
                     raise
                 except Exception as e:
+                    if isinstance(e, CopilotQuotaError):
+                        worker.image_quota_until = time.time() + IMAGE_QUOTA_COOLDOWN_SEC
+                        print(f"[!] [이미지 한도] {worker.name}(:{worker.port}) 계정을 "
+                              f"{time.strftime('%m-%d %H:%M', time.localtime(worker.image_quota_until))}까지 이미지 요청에서 제외합니다.")
                     if (attempt + 1) < max_attempts:
                         excluded_ports.add(worker.port)
                         print(f"[!] [이미지 페일오버] {worker.name}(:{worker.port}) 실패 ({type(e).__name__}: {e}), 다음 계정으로 전환합니다.")
                         continue
+                    if isinstance(e, CopilotQuotaError):
+                        raise CopilotQuotaError(f"[{worker.name} :{worker.port}] {e}") from e
                     raise
                 finally:
                     worker._reserved = False

@@ -388,6 +388,7 @@ class TestAccountManagement(unittest.TestCase):
              patch.object(w, "ensure_model_selected", AsyncMock()), \
              patch.object(w, "new_chat", AsyncMock()) as mock_new_chat, \
              patch.object(w, "_submit_prompt", AsyncMock()), \
+             patch.object(w, "_clear_attachments", AsyncMock()), \
              patch.object(engine.asyncio, "sleep", AsyncMock()):
             # reset_chat=False must preserve conversation and defer periodic recycle
             p_keep = asyncio.run(w._prepare_and_submit("follow-up", reset_chat=False))
@@ -415,6 +416,7 @@ class TestAccountManagement(unittest.TestCase):
              patch.object(w, "_wait_for_composer", AsyncMock(return_value=True)), \
              patch.object(w, "ensure_model_selected", AsyncMock()), \
              patch.object(w, "_submit_prompt", AsyncMock()), \
+             patch.object(w, "_clear_attachments", AsyncMock()), \
              patch.object(engine.asyncio, "sleep", AsyncMock()):
             p_recovered = asyncio.run(w._prepare_and_submit("retry", reset_chat=False))
             self.assertIs(p_recovered, new_p2)

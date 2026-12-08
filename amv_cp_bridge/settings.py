@@ -9,8 +9,9 @@ import json
 import os
 from pathlib import Path
 from typing import Dict, Any
+from amv_hub import get_service_config_dir
 
-CONFIG_DIR = os.path.join(str(Path.home()), ".amv_cp_bridge")
+CONFIG_DIR = get_service_config_dir("copilot", ".amv_cp_bridge")
 SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {

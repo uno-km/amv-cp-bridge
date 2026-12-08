@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Fixed (2026-12-03, still-working reply)
+- A reply "아직 작업하는 중입니다" without an image is waited on for up to 120 s before the job is failed. Whether the image then arrives in the same reply has not been confirmed live.
+
+### Fixed (2026-12-03, progress placeholder)
+- An image job is no longer ended while the reply only says "이미지 생성 중..." (the bridge reported "no image" and failed over although the image was still being made).
+
+### Fixed (2026-12-03, leftover attachments)
+- Files left in the composer by an interrupted job are removed before the next prompt; they were kept, piled up and blocked sending (or would have been sent as extra references).
+- A prompt is not sent until the upload progress bar is gone; after 60 s the job fails with `AMU_ERR_ATTACHMENT`.
+
+### Fixed (2026-12-03, daily limit wording)
+- "오늘은 이미지를 더 생성할 수 없습니다" is recognised as the daily image limit (6 h cooldown, failover) instead of a policy refusal.
+- "지금은 이미지를 더 생성할 수 없습니다. 내일 다시 …" is recognised the same way (it was classified as a transient limit, without cooldown).
+
+### Fixed (2026-12-02, claimed image limit)
+- A reply that claims an "image generation limit" without naming a daily quota is no longer treated as a policy refusal (HTTP 422, no failover): the next account is tried, without starting the 6 h cooldown. If it is the last account the gateway answers 429.
+
+### Fixed (2026-11-30, image generation)
+- A prompt is no longer sent when a reference file is missing or cannot be attached (`AMU_ERR_ATTACHMENT`).
+- An account that reports the daily image limit is skipped for image requests for 6 h (`AMV_CP_IMAGE_QUOTA_COOLDOWN_SEC`); when every account is waiting the error names them.
+- Watchdog: an image job is aborted after `timeout_sec + 150 s` instead of waiting forever when the browser disappears (`AMU_ERR_WATCHDOG`).
+
 ### Security
 - Browser-origin guard: requests whose `Origin` is not an allow-listed dashboard origin or a `chrome-extension://` origin, cross-site browser requests and non-loopback `Host` headers are rejected (403).
 - Attachments from browser-origin requests accept only data URIs; unresolvable attachments (missing file, malformed data URI) return 400 instead of being skipped, and temporary files from a partially parsed request are removed.
