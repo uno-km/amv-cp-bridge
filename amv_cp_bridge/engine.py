@@ -55,6 +55,18 @@ except ValueError:
     TAB_RECYCLE_INTERVAL = 15
 
 
+import logging
+try:  # shared usage/limit ledger (amv-usage-ledger)
+    from amv_ledger import hooks as ledger
+except ImportError:  # loud, not silent: the bridge still runs, but other agents will not see its limits
+    logging.getLogger("amv_ledger").error("AMU_ERR_LEDGER_MISSING: amv-usage-ledger is not installed; limits are not recorded")
+    ledger = None
+try:  # shared "eye": a failed screen is read by the Claude API, only the verdict is logged
+    from amv_media_common import eye as _eye
+except ImportError:
+    _eye = None
+
+
 class CopilotLoginRequired(RuntimeError):
     """The account profile is not signed in to Microsoft 365 Copilot."""
 
@@ -436,6 +448,11 @@ class CopilotWorker:
     def _set_login_state(self, state: str):
         self.login_state = state
         _write_login_state(self.port, state)
+        if ledger:
+            if state == "ok":
+                ledger.logged_in("copilot", self.port)
+            elif state == "required":
+                ledger.login_required("copilot", self.port)
 
     def _set_verify_meta(
         self,
@@ -1333,6 +1350,7 @@ class CopilotWorker:
                     self._tab_request_count += 1
                     self._schedule_standby()
 
+    @(ledger.tracked("copilot", CopilotQuotaError) if ledger else (lambda fn: fn))
     async def generate_image(
         self,
         prompt: str,
@@ -2282,7 +2300,14 @@ class CopilotPool:
     ) -> Dict[str, Any]:
         """이미지 생성: 완료 시까지 버퍼링하고 정책 거부를 제외한 실패/할당량 소진 시 다음 워커로 페일오버한다."""
         now = time.time()
-        cooling = [w for w in self.workers if getattr(w, "image_quota_until", 0.0) > now]
+        shared = {w.port: ledger.blocked("copilot", w.port) for w in self.workers} if ledger else {}
+        for w in self.workers:  # limits other agents recorded count here too
+            block = shared.get(w.port)
+            if block and block.until > getattr(w, "image_quota_until", 0.0):
+                w.image_quota_until = w._ledger_until = block.until
+            elif not block and getattr(w, "_ledger_until", 0.0) and w._ledger_until == w.image_quota_until:
+                w.image_quota_until = w._ledger_until = 0.0  # the ledger entry was cleared
+        cooling = [w for w in self.workers if getattr(w, "image_quota_until", 0.0) > now or shared.get(w.port)]
         if self.workers and len(cooling) == len(self.workers):
             waits = ", ".join(f"{w.name}(:{w.port}) {time.strftime('%m-%d %H:%M', time.localtime(w.image_quota_until))}까지" for w in cooling)
             raise CopilotQuotaError(f"[일일 한도 초과] 모든 Copilot 계정이 이미지 한도 대기 중입니다: {waits}")
@@ -2310,6 +2335,9 @@ class CopilotPool:
                             "workers": self._worker_brief()})
                 try:
                     limit = timeout_sec + IMAGE_WATCHDOG_GRACE_SEC
+                    held = ledger.take("copilot", worker.port) if ledger else None
+                    if held:
+                        raise CopilotQuotaError(f"ledger: {held.reason}")
                     try:
                         out = await asyncio.wait_for(
                             worker.generate_image(
@@ -2332,14 +2360,20 @@ class CopilotPool:
                     collected_bytes = sum(int(im.get("bytes_len", 0)) for im in out.get("images", []))
                     resp_text = str(out.get("text") or "")
                     success = True
+                    if ledger:
+                        ledger.success("copilot", worker.port)
                     return out
                 except CopilotPolicyRefusalError:
                     raise
                 except Exception as e:
-                    if isinstance(e, CopilotQuotaError):
+                    if isinstance(e, CopilotQuotaError) and not str(e).startswith("ledger:"):
                         worker.image_quota_until = time.time() + IMAGE_QUOTA_COOLDOWN_SEC
+                        if ledger:
+                            ledger.limit("copilot", worker.port, str(e), reset_in=IMAGE_QUOTA_COOLDOWN_SEC)
                         print(f"[!] [이미지 한도] {worker.name}(:{worker.port}) 계정을 "
                               f"{time.strftime('%m-%d %H:%M', time.localtime(worker.image_quota_until))}까지 이미지 요청에서 제외합니다.")
+                    if _eye and getattr(worker, "page", None) is not None and not isinstance(e, CopilotQuotaError):
+                        await _eye.diagnose_async(worker.page, f"copilot:{worker.port}")
                     if (attempt + 1) < max_attempts:
                         excluded_ports.add(worker.port)
                         print(f"[!] [이미지 페일오버] {worker.name}(:{worker.port}) 실패 ({type(e).__name__}: {e}), 다음 계정으로 전환합니다.")
@@ -2349,6 +2383,8 @@ class CopilotPool:
                     raise
                 finally:
                     worker._reserved = False
+                    if ledger:
+                        ledger.give("copilot", worker.port)
         finally:
             if last_worker is not None:
                 self._finalize_task(
