@@ -2300,7 +2300,11 @@ class CopilotPool:
     ) -> Dict[str, Any]:
         """이미지 생성: 완료 시까지 버퍼링하고 정책 거부를 제외한 실패/할당량 소진 시 다음 워커로 페일오버한다."""
         now = time.time()
-        shared = {w.port: ledger.blocked("copilot", w.port) for w in self.workers} if ledger else {}
+        shared = (
+            await asyncio.to_thread(lambda: {w.port: ledger.blocked("copilot", w.port) for w in self.workers})
+            if ledger
+            else {}
+        )
         for w in self.workers:  # limits other agents recorded count here too
             block = shared.get(w.port)
             if block and block.until > getattr(w, "image_quota_until", 0.0):
@@ -2335,7 +2339,7 @@ class CopilotPool:
                             "workers": self._worker_brief()})
                 try:
                     limit = timeout_sec + IMAGE_WATCHDOG_GRACE_SEC
-                    held = ledger.take("copilot", worker.port) if ledger else None
+                    held = await asyncio.to_thread(ledger.take, "copilot", worker.port) if ledger else None
                     if held:
                         raise CopilotQuotaError(f"ledger: {held.reason}")
                     try:
@@ -2361,7 +2365,7 @@ class CopilotPool:
                     resp_text = str(out.get("text") or "")
                     success = True
                     if ledger:
-                        ledger.success("copilot", worker.port)
+                        await asyncio.to_thread(ledger.success, "copilot", worker.port)
                     return out
                 except CopilotPolicyRefusalError:
                     raise
@@ -2369,7 +2373,9 @@ class CopilotPool:
                     if isinstance(e, CopilotQuotaError) and not str(e).startswith("ledger:"):
                         worker.image_quota_until = time.time() + IMAGE_QUOTA_COOLDOWN_SEC
                         if ledger:
-                            ledger.limit("copilot", worker.port, str(e), reset_in=IMAGE_QUOTA_COOLDOWN_SEC)
+                            await asyncio.to_thread(
+                                ledger.limit, "copilot", worker.port, str(e), reset_in=IMAGE_QUOTA_COOLDOWN_SEC
+                            )
                         print(f"[!] [이미지 한도] {worker.name}(:{worker.port}) 계정을 "
                               f"{time.strftime('%m-%d %H:%M', time.localtime(worker.image_quota_until))}까지 이미지 요청에서 제외합니다.")
                     if _eye and getattr(worker, "page", None) is not None and not isinstance(e, CopilotQuotaError):
@@ -2384,7 +2390,7 @@ class CopilotPool:
                 finally:
                     worker._reserved = False
                     if ledger:
-                        ledger.give("copilot", worker.port)
+                        await asyncio.to_thread(ledger.give, "copilot", worker.port)
         finally:
             if last_worker is not None:
                 self._finalize_task(
